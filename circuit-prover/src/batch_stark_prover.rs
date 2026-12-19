@@ -136,19 +136,18 @@ fn ensure_safe_hiding_parallelism(is_zk: bool) -> Result<(), BatchStarkProverErr
 #[cfg(feature = "parallel")]
 fn run_native_proof_in_pool<R: Send>(
     is_zk: bool,
+    hiding_workers: usize,
     prove: impl FnOnce() -> R + Send,
 ) -> Result<R, BatchStarkProverError> {
     if is_zk {
-        // Hiding batch proofs run on one Rayon worker and give up native batch parallelism.
-        // TODO: drop this pool once hiding batch proving is re-validated under Rayon;
-        // the pinned Plonky3 revision draws hiding randomness outside its parallel
-        // work (Plonky3#2368).
+        // Keep the isolated one-worker default. Additional workers are an explicit
+        // research opt-in; they are not a change to the hiding protocol or its parameters.
         let pool = rayon::ThreadPoolBuilder::new()
-            .num_threads(1)
+            .num_threads(hiding_workers)
             .build()
             .map_err(|error| {
                 BatchStarkProverError::Prove(format!(
-                    "failed to create the one-worker pool for hiding batch proving: {error}"
+                    "failed to create the isolated pool for hiding batch proving: {error}"
                 ))
             })?;
         let dispatch = tracing::dispatcher::get_default(Clone::clone);
@@ -163,6 +162,7 @@ fn run_native_proof_in_pool<R: Send>(
 #[cfg(not(feature = "parallel"))]
 fn run_native_proof_in_pool<R>(
     _is_zk: bool,
+    _hiding_workers: usize,
     prove: impl FnOnce() -> R,
 ) -> Result<R, BatchStarkProverError> {
     Ok(prove())
@@ -746,6 +746,8 @@ where
     non_primitive_provers: Vec<Box<dyn TableProver<SC>>>,
     /// When true, run the lookup debugger before proving to report imbalanced multisets.
     debug_lookups: bool,
+    /// Native hiding pool width; one unless explicitly opted into research mode.
+    hiding_workers: usize,
 }
 
 /// Opaque proving owner created by committing one finalized, trusted circuit relation.
@@ -1780,7 +1782,24 @@ where
             alu_variant: AirVariant::Optimized,
             non_primitive_provers: Vec::new(),
             debug_lookups: false,
+            hiding_workers: 1,
         }
+    }
+
+    /// Opt into an experimental isolated native hiding pool for research only.
+    /// The default remains one worker. This does not qualify parallel hiding for production.
+    #[cfg(feature = "parallel")]
+    pub fn with_research_hiding_workers(
+        mut self,
+        workers: usize,
+    ) -> Result<Self, BatchStarkProverError> {
+        if !matches!(workers, 1 | 2 | 4 | 8) {
+            return Err(BatchStarkProverError::Prove(
+                "research hiding workers must be 1, 2, 4, or 8".into(),
+            ));
+        }
+        self.hiding_workers = workers;
+        Ok(self)
     }
 
     /// Override the default [`TablePacking`] configuration (builder-style).
@@ -2491,9 +2510,11 @@ where
                 check_lookups(&debug_instances);
             }
 
-            let native_proof = run_native_proof_in_pool(self.config.is_zk() != 0, || {
-                p3_batch_stark::prove_batch(&self.config, &instances, effective_prover_data)
-            })?;
+            let native_proof = run_native_proof_in_pool(
+                self.config.is_zk() != 0,
+                self.hiding_workers,
+                || p3_batch_stark::prove_batch(&self.config, &instances, effective_prover_data),
+            )?;
             native_proof.map_err(|e| BatchStarkProverError::Prove(format!("{e:?}")))?
         };
 
