@@ -596,6 +596,97 @@ fn hiding_proof_quotients_use_single_worker_pool_inside_parallel_caller() {
 
 #[cfg(feature = "parallel")]
 #[test]
+fn research_parallel_hiding_fresh_proofs_and_pool_widths() {
+    const SALT_ELEMS: usize = 4;
+    type HidingValMmcs = MerkleTreeHidingMmcs<
+        <KoalaBear as p3_field::Field>::Packing,
+        <KoalaBear as p3_field::Field>::Packing,
+        MyHash,
+        MyCompress,
+        StdRng,
+        2,
+        DIGEST_ELEMS,
+        SALT_ELEMS,
+    >;
+    type HidingChallengeMmcs = ExtensionMmcs<KoalaBear, Challenge, HidingValMmcs>;
+    type HidingPcs = HidingFriPcs<KoalaBear, Dft, HidingValMmcs, HidingChallengeMmcs, StdRng>;
+    type HidingConfig = StarkConfig<CountingPcs<HidingPcs>, Challenge, Challenger>;
+
+    for invalid in [0, 3, 16, usize::MAX] {
+        assert!(
+            BatchStarkProver::new(config::baby_bear())
+                .with_research_hiding_workers(invalid)
+                .is_err()
+        );
+    }
+
+    // Fixed seeds are for reproducible regression only, not privacy qualification.
+    for workers in [1, 2, 4, 8] {
+        let permutation = default_koalabear_poseidon2_16();
+        let value_mmcs = HidingValMmcs::new(
+            MyHash::new(permutation.clone()),
+            MyCompress::new(permutation.clone()),
+            0,
+            StdRng::seed_from_u64(11),
+        );
+        let fri_params = FriParameters::new_testing(HidingChallengeMmcs::new(value_mmcs.clone()), 0);
+        let pcs = HidingPcs::new(
+            Dft::default(),
+            value_mmcs,
+            fri_params,
+            4,
+            StdRng::seed_from_u64(7),
+        );
+        let (pcs, preprocessing_commits) = CountingPcs::new(pcs);
+        let (pcs, quotient_calls) = pcs.expect_quotient_workers(workers, None);
+        let config = HidingConfig::new(pcs, Challenger::new(permutation));
+
+        let mut builder = CircuitBuilder::<KoalaBear>::new();
+        let private = builder.alloc_private_inputs(1, "private regression witness")[0];
+        let two = builder.define_const(KoalaBear::TWO);
+        let expected = builder.define_const(KoalaBear::from_u32(6));
+        let product = builder.mul(private, two);
+        builder.connect(product, expected);
+        let circuit = builder.build().unwrap();
+        let mut runner = circuit.runner();
+        runner.set_private_inputs(&[KoalaBear::from_u32(3)]).unwrap();
+        let traces = runner.run().unwrap();
+
+        let prepared = BatchStarkProver::new(config)
+            .with_table_packing(TablePacking::new(4, 4).with_min_trace_height(32))
+            .with_research_hiding_workers(workers)
+            .unwrap()
+            .prepare_circuit::<KoalaBear, 1>(&circuit, &[], &[], ConstraintProfile::Standard)
+            .unwrap();
+        let verifier = prepared.verifier();
+        let mut first = prepared.prove(&traces).unwrap();
+        let first_calls = quotient_calls.load(Ordering::SeqCst);
+        assert!(first_calls > 0);
+        let second = prepared.prove(&traces).unwrap();
+        assert!(quotient_calls.load(Ordering::SeqCst) > first_calls);
+        assert_eq!(preprocessing_commits.load(Ordering::SeqCst), 1);
+
+        verifier.verify(&first, &[]).unwrap();
+        verifier.verify(&second, &[]).unwrap();
+        assert_ne!(first.proof.commitments.main, second.proof.commitments.main);
+        assert_ne!(
+            first.proof.commitments.quotient_chunks,
+            second.proof.commitments.quotient_chunks
+        );
+        assert!(first.proof.commitments.random.is_some());
+        assert!(second.proof.commitments.random.is_some());
+        assert_ne!(first.proof.commitments.random, second.proof.commitments.random);
+
+        let original = first.proof.commitments.main.clone();
+        first.proof.commitments.main = second.proof.commitments.main.clone();
+        assert!(verifier.verify(&first, &[]).is_err());
+        first.proof.commitments.main = original;
+        verifier.verify(&first, &[]).unwrap();
+    }
+}
+
+#[cfg(feature = "parallel")]
+#[test]
 fn non_hiding_proof_quotients_keep_parallel_caller_pool() {
     use p3_test_utils::koala_bear_params::{ChallengeMmcs, MyMmcs, MyPcs};
 
